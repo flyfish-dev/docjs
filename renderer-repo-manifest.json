@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-06-28T09:22:52.982Z",
+  "sourceBranch": "main",
+  "sourceCommit": "4edc6019",
+  "organization": "flyfish-dev",
+  "rendererId": "doc",
+  "packageName": "@file-viewer/doc",
+  "packageVersion": "2.1.10",
+  "repository": "docjs",
+  "github": "https://github.com/flyfish-dev/docjs",
+  "gitee": "https://gitee.com/flyfish-dev/docjs",
+  "entryFormats": [
+    "esm",
+    "types",
+    "worker"
+  ],
+  "sourcePackageDir": "packages/renderers/doc",
+  "publicSource": true
+}
