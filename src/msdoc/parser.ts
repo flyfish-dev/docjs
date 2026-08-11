@@ -3,8 +3,9 @@ import { cleanTextControlChars, pushWarning, shallowEqual, uniqueId } from '../c
 import { parseClx, buildPieceTextCache, getTextByCp, splitParagraphRanges } from './clx.js';
 import { DOC_CONTROL } from './constants.js';
 import { parseFib } from './fib.js';
-import { readChpxRuns, readPapxRuns, type ChpxRun, type PapxRun } from './fkp.js';
+import { readChpxRuns, readPapxRuns, type ChpxRun } from './fkp.js';
 import { parseFonts } from './fonts.js';
+import { parseHtmlWordDocumentStream } from './html-word.js';
 import { extractObjectPool, extractPictureAsset } from './objects.js';
 import {
   applyTableStateToCells,
@@ -22,7 +23,6 @@ import type {
   FieldInstruction,
   FontInfo,
   FontsCollection,
-  ImageAsset,
   InlineNode,
   MsDocAsset,
   MsDocParseOptions,
@@ -31,6 +31,7 @@ import type {
   ParagraphBlock,
   ParagraphModel,
   ParagraphRange,
+  ParsedFib,
   ResolvedStyle,
   StyleCollection,
   TableBlock,
@@ -170,12 +171,80 @@ function normalizePlainTextChar(ch: string): string {
     case DOC_CONTROL.nonBreakingHyphen:
       return '-';
     case DOC_CONTROL.nonRequiredHyphen:
-      return '';
     case DOC_CONTROL.annotationRef:
+    case DOC_CONTROL.textBoxPlaceholder:
       return '';
     default:
       return ch;
   }
+}
+
+function normalizeParagraphText(text: string): string {
+  return text.replaceAll(DOC_CONTROL.textBoxPlaceholder, '');
+}
+
+interface StoryRange {
+  kind: 'main' | 'footnote' | 'header' | 'macro' | 'annotation' | 'endnote' | 'textbox' | 'header-textbox';
+  cpStart: number;
+  cpEnd: number;
+}
+
+function getDocumentStoryRanges(fib: ParsedFib, documentLength: number): StoryRange[] {
+  const storyLengths: Array<[StoryRange['kind'], number]> = [
+    ['main', fib.fibRgLw.ccpText],
+    ['footnote', fib.fibRgLw.ccpFtn],
+    ['header', fib.fibRgLw.ccpHdd],
+    ['macro', fib.fibRgLw.ccpMcr],
+    ['annotation', fib.fibRgLw.ccpAtn],
+    ['endnote', fib.fibRgLw.ccpEdn],
+    ['textbox', fib.fibRgLw.ccpTxbx],
+    ['header-textbox', fib.fibRgLw.ccpHdrTxbx],
+  ];
+  const hasDeclaredStories = storyLengths.some(([, length]) => length > 0);
+  if (!hasDeclaredStories) return [{ kind: 'main', cpStart: 0, cpEnd: documentLength }];
+
+  const ranges: StoryRange[] = [];
+  let cp = 0;
+  for (const [kind, rawLength] of storyLengths) {
+    const length = Math.max(0, rawLength || 0);
+    const cpStart = Math.min(cp, documentLength);
+    cp += length;
+    const cpEnd = Math.min(cp, documentLength);
+    ranges.push({ kind, cpStart, cpEnd });
+  }
+  return ranges;
+}
+
+function buildStoryParagraphRanges(
+  story: StoryRange,
+  documentText: string,
+  papxRuns: Array<{ cpStart: number; cpEnd: number; styleId: number; properties: DecodedProperty[] }>,
+): Array<ParagraphRange & { storyKind: StoryRange['kind'] }> {
+  if (story.cpEnd <= story.cpStart) return [];
+  const runs = papxRuns.filter((run) => run.cpStart < story.cpEnd && run.cpEnd > story.cpStart);
+  if (runs.length) {
+    return runs.map((run) => {
+      const cpStart = Math.max(story.cpStart, run.cpStart);
+      const cpEnd = Math.min(story.cpEnd, run.cpEnd);
+      return {
+        cpStart,
+        cpEnd,
+        terminator: documentText[cpEnd - 1] || '',
+        styleId: run.styleId,
+        properties: run.properties,
+        storyKind: story.kind,
+      };
+    }).filter((range) => range.cpEnd > range.cpStart);
+  }
+
+  return splitParagraphRanges(documentText.slice(story.cpStart, story.cpEnd)).map((range) => ({
+    ...range,
+    cpStart: range.cpStart + story.cpStart,
+    cpEnd: range.cpEnd + story.cpStart,
+    styleId: 0,
+    properties: [],
+    storyKind: story.kind,
+  }));
 }
 
 function buildInlineNodes(segments: CharSegment[], resolveAsset: (charState: CharState) => MsDocAsset | null): InlineNode[] {
@@ -265,6 +334,7 @@ function buildCharSegments(
   baseCharProps: DecodedProperty[],
   resolveFont: (fontId: number | undefined) => FontInfo | null,
   cursorRef: { index: number },
+  forceReadableColors = false,
 ): CharSegment[] {
   const overlaps = getOverlappingRuns(chpxRuns, range.cpStart, range.cpEnd, cursorRef);
   const boundaries = new Set<number>([range.cpStart, range.cpEnd]);
@@ -285,6 +355,7 @@ function buildCharSegments(
     const charStyleProps = directState.charStyleId != null ? styles.resolveStyle(directState.charStyleId).charProps : [];
     const finalProps = mergePropertyArrays(baseCharProps, charStyleProps, directProps);
     const state = charPropsToState(finalProps);
+    if (forceReadableColors && state.colorIndex === 8) state.colorIndex = 1;
     const font = resolveFont(state.fontFamilyId);
     if (font) state.fontFamily = font.name || font.altName || undefined;
     const localStart = cpStart - range.cpStart;
@@ -302,6 +373,7 @@ function buildCharSegments(
 
   if (!segments.length && paragraphText) {
     const state = charPropsToState(baseCharProps);
+    if (forceReadableColors && state.colorIndex === 8) state.colorIndex = 1;
     const font = resolveFont(state.fontFamilyId);
     if (font) state.fontFamily = font.name || font.altName || undefined;
     segments.push({ cpStart: range.cpStart, cpEnd: range.cpEnd, text: paragraphText, state });
@@ -311,7 +383,7 @@ function buildCharSegments(
 }
 
 function buildParagraphModel(
-  range: ParagraphRange,
+  range: ParagraphRange & { storyKind?: StoryRange['kind'] },
   paragraphText: string,
   styles: StyleCollection,
   fonts: FontsCollection,
@@ -332,7 +404,16 @@ function buildParagraphModel(
 
   const baseCharProps = paraStyle.charProps;
   const resolveFont = (fontId: number | undefined) => fonts.byIndex(fontId);
-  const segments = buildCharSegments(range, paragraphText, chpxRuns, styles, baseCharProps, resolveFont, chpxCursor);
+  const segments = buildCharSegments(
+    range,
+    paragraphText,
+    chpxRuns,
+    styles,
+    baseCharProps,
+    resolveFont,
+    chpxCursor,
+    range.storyKind === 'textbox' || range.storyKind === 'header-textbox',
+  );
   const inlines = buildInlineNodes(segments, resolveAsset);
 
   return {
@@ -353,25 +434,40 @@ function buildParagraphModel(
   };
 }
 
-function finalizeTableGrid(rows: TableRowBlock[]): void {
+export function finalizeTableGrid(rows: TableRowBlock[]): void {
   for (const row of rows) {
-    for (let i = 0; i < row.cells.length; i += 1) {
-      const cell = row.cells[i]!;
-      const merge = cell.meta?.merge || 0;
-      cell.colIndex = i;
+    row.cells.forEach((cell, index) => {
+      cell.colIndex = index;
       cell.colspan = 1;
       cell.rowspan = 1;
       cell.hidden = false;
+    });
+    for (let i = 0; i < row.cells.length; i += 1) {
+      const cell = row.cells[i]!;
+      const merge = cell.meta?.merge || 0;
       if (merge === 1) {
-        cell.hidden = true;
         continue;
       }
       if (merge > 1) {
         let j = i + 1;
         while (j < row.cells.length && (row.cells[j]!.meta?.merge || 0) === 1) {
           row.cells[j]!.hidden = true;
-          cell.colspan += 1;
+          cell.colspan = (cell.colspan || 1) + 1;
           j += 1;
+        }
+        const lastCell = row.cells[j - 1];
+        if (cell.meta && lastCell?.meta && lastCell !== cell) {
+          cell.meta.rightBoundary = lastCell.meta.rightBoundary;
+          if (cell.meta.leftBoundary != null && cell.meta.rightBoundary != null) {
+            cell.meta.width = Math.max(0, cell.meta.rightBoundary - cell.meta.leftBoundary);
+          }
+          const rightBorder = lastCell.meta.borders?.right;
+          if (rightBorder) {
+            cell.meta.borders = {
+              ...(cell.meta.borders || {}),
+              right: rightBorder,
+            };
+          }
         }
       }
     }
@@ -383,7 +479,6 @@ function finalizeTableGrid(rows: TableRowBlock[]): void {
       if (cell.hidden) continue;
       const vertMerge = cell.meta?.vertMerge || 0;
       if (vertMerge === 1) {
-        cell.hidden = true;
         continue;
       }
       if (vertMerge > 1) {
@@ -404,9 +499,69 @@ function finalizeTableGrid(rows: TableRowBlock[]): void {
           cell.rowspan = (cell.rowspan || 1) + 1;
           nextIndex += 1;
         }
+        const bottomCell = rows[nextIndex - 1]?.cells[cell.colIndex || 0];
+        const bottomBorder = bottomCell?.meta?.borders?.bottom;
+        if (cell.meta && bottomCell?.meta && bottomCell !== cell && bottomBorder) {
+          cell.meta.borders = {
+            ...(cell.meta.borders || {}),
+            bottom: bottomBorder,
+          };
+        }
       }
     }
   }
+
+  // HTML tables need one shared column grid even when Word stores a different
+  // TDefTable boundary list per row (usually because cells are merged). Map
+  // every visible cell back onto the union of physical boundaries so colspan
+  // preserves the original geometry instead of squeezing later row cells.
+  const boundaries = Array.from(new Set(rows.flatMap((row) => row.cells.flatMap((cell) => {
+    const left = cell.meta?.leftBoundary;
+    const right = cell.meta?.rightBoundary;
+    return [left, right].filter((value): value is number => value != null);
+  })))).sort((left, right) => left - right);
+  if (boundaries.length > 1) {
+    for (const row of rows) {
+      for (const cell of row.cells) {
+        if (!cell.meta) continue;
+        const leftIndex = boundaries.indexOf(cell.meta.leftBoundary ?? Number.NaN);
+        const rightIndex = boundaries.indexOf(cell.meta.rightBoundary ?? Number.NaN);
+        if (leftIndex >= 0) cell.colIndex = leftIndex;
+        if (!cell.hidden && leftIndex >= 0 && rightIndex > leftIndex) {
+          cell.colspan = rightIndex - leftIndex;
+        }
+      }
+    }
+  }
+}
+
+function resolveTableGridBorders(rows: TableRowBlock[]): void {
+  const hasOwnBorder = (borders: Record<string, unknown>, side: string) => (
+    Object.prototype.hasOwnProperty.call(borders, side) && (() => {
+      const border = borders[side] as { borderType?: number; nil?: boolean } | undefined;
+      // An all-zero BRC is an empty cell-level value and still inherits the
+      // table edge/inside border. NilBrc is the explicit "no border" value.
+      return Boolean(border?.nil || border?.borderType);
+    })()
+  );
+  rows.forEach((row, rowIndex) => {
+    row.cells.forEach((cell) => {
+      if (cell.hidden || !cell.meta) return;
+      const explicit = { ...(cell.meta.borders || {}) };
+      const table = row.state.borders || {};
+      const startColumn = cell.colIndex || 0;
+      const endColumn = startColumn + (cell.colspan || 1);
+      const endRow = rowIndex + (cell.rowspan || 1);
+      const assignFallback = (side: string, border: typeof table.top) => {
+        if (!hasOwnBorder(explicit, side) && border) explicit[side] = border;
+      };
+      assignFallback('top', rowIndex === 0 ? table.top : table.horizontalInside);
+      assignFallback('bottom', endRow >= rows.length ? table.bottom : table.horizontalInside);
+      assignFallback('left', startColumn === 0 ? table.left : table.verticalInside);
+      assignFallback('right', endColumn >= row.cells.length ? table.right : table.verticalInside);
+      cell.meta.borders = explicit;
+    });
+  });
 }
 
 function paragraphToBlock(paragraph: ParagraphModel): ParagraphBlock {
@@ -421,26 +576,84 @@ function paragraphToBlock(paragraph: ParagraphModel): ParagraphBlock {
   };
 }
 
-function normalizeRowEndOnlyTables(paragraphs: ParagraphModel[]): void {
+function tableGridSignature(paragraph: ParagraphModel): string {
+  const cells = applyTableStateToCells(paragraph.tableState);
+  if (!cells.length) return '';
+  const state = paragraph.tableState;
+  const border = (side: keyof typeof state.borders) => {
+    const value = state.borders?.[side];
+    return `${value?.borderType ?? ''}:${value?.lineWidth ?? ''}:${value?.nil ? 1 : 0}`;
+  };
+  return [
+    cells[0]?.leftBoundary ?? '',
+    cells[cells.length - 1]?.rightBoundary ?? '',
+    state.alignment ?? '',
+    state.leftIndent ?? '',
+    state.gapHalf ?? '',
+    state.rtl ? 1 : 0,
+    border('top'),
+    border('left'),
+    border('bottom'),
+    border('right'),
+    border('horizontalInside'),
+    border('verticalInside'),
+  ].join('|');
+}
+
+function inheritRowEndTableState(paragraph: ParagraphModel, rowEnd: ParagraphModel): void {
+  paragraph.paraState.inTable = true;
+  paragraph.paraState.itap = Math.max(rowEnd.paraState.itap || 1, paragraph.paraState.itap || 0);
+  paragraph.tableState = rowEnd.tableState;
+  paragraph.tableProps = rowEnd.tableProps;
+}
+
+export function normalizeRowEndOnlyTables(paragraphs: ParagraphModel[]): void {
   for (let index = 0; index < paragraphs.length; index += 1) {
     const rowEnd = paragraphs[index]!;
-    const cellCount = rowEnd.tableState.defTable?.cells?.length || 0;
+    const cellCount = applyTableStateToCells(rowEnd.tableState).length;
     if (!rowEnd.paraState.tableRowEnd || !cellCount) continue;
 
     rowEnd.paraState.inTable = true;
     rowEnd.paraState.itap = Math.max(1, rowEnd.paraState.itap || 0);
 
     let remainingCells = cellCount;
-    for (let cursor = index - 1; cursor >= 0 && remainingCells > 0; cursor -= 1) {
+    let cursor = index - 1;
+    const rowParagraphs: ParagraphModel[] = [];
+    for (; cursor >= 0 && remainingCells > 0; cursor -= 1) {
       const paragraph = paragraphs[cursor]!;
       if (paragraph.paraState.tableRowEnd || paragraph.paraState.innerTableRowEnd) break;
-      if (paragraph.terminator !== DOC_CONTROL.cellMark) break;
-      paragraph.paraState.inTable = true;
-      paragraph.paraState.itap = Math.max(rowEnd.paraState.itap || 1, paragraph.paraState.itap || 0);
-      paragraph.tableState = rowEnd.tableState;
-      paragraph.tableProps = rowEnd.tableProps;
-      remainingCells -= 1;
+      rowParagraphs.push(paragraph);
+      if (paragraph.terminator === DOC_CONTROL.cellMark) remainingCells -= 1;
     }
+
+    if (remainingCells > 0) continue;
+
+    // Some Word/WPS producers store all table properties only on the row-end
+    // PAPX. Paragraph marks inside a cell then look like ordinary paragraphs.
+    // When the immediately preceding row has the same outer grid and table
+    // border identity, everything between the two row terminators belongs to
+    // the current row, including leading paragraphs in its first cell.
+    let previousRowEndIndex = cursor;
+    while (
+      previousRowEndIndex >= 0
+      && !paragraphs[previousRowEndIndex]!.paraState.tableRowEnd
+      && !paragraphs[previousRowEndIndex]!.paraState.innerTableRowEnd
+      && paragraphs[previousRowEndIndex]!.terminator !== DOC_CONTROL.cellMark
+    ) {
+      previousRowEndIndex -= 1;
+    }
+    const previousRowEnd = paragraphs[previousRowEndIndex];
+    if (
+      previousRowEnd?.paraState.tableRowEnd
+      && tableGridSignature(previousRowEnd) === tableGridSignature(rowEnd)
+    ) {
+      for (let leading = previousRowEndIndex + 1; leading < index; leading += 1) {
+        const paragraph = paragraphs[leading]!;
+        if (!rowParagraphs.includes(paragraph)) rowParagraphs.push(paragraph);
+      }
+    }
+
+    rowParagraphs.forEach((paragraph) => inheritRowEndTableState(paragraph, rowEnd));
   }
 }
 
@@ -493,6 +706,7 @@ function buildTableBlock(tableParagraphs: ParagraphModel[]): TableBlock {
   }
 
   finalizeTableGrid(rows);
+  resolveTableGridBorders(rows);
 
   const gridWidthTwips = rows.find((row) => row.gridWidthTwips)?.gridWidthTwips || 0;
   const depth = Math.max(...tableParagraphs.map((paragraph) => getTableDepth(paragraph.paraState)), 1);
@@ -542,6 +756,12 @@ export function parseMsDoc(input: ArrayBuffer | Uint8Array | ArrayBufferView, op
   const wordBytes = cfb.getStream('/WordDocument');
   if (!wordBytes) throw new Error('Missing WordDocument stream');
 
+  const htmlDocument = parseHtmlWordDocumentStream(wordBytes);
+  if (htmlDocument) {
+    htmlDocument.warnings.unshift(...(cfb.warnings || []));
+    return htmlDocument;
+  }
+
   const fib = parseFib(wordBytes);
   if (fib.base.wIdent !== 0xA5EC) {
     pushWarning(warnings, `Unexpected FIB identifier: 0x${fib.base.wIdent.toString(16)}`);
@@ -557,24 +777,32 @@ export function parseMsDoc(input: ArrayBuffer | Uint8Array | ArrayBufferView, op
   const clx = parseClx(tableBytes, fib.fibRgFcLcb);
   const pieceTexts = buildPieceTextCache(wordBytes, clx);
   const documentText = pieceTexts.join('');
-  const mainStoryEnd = fib.fibRgLw.ccpText > 0 ? fib.fibRgLw.ccpText : documentText.length;
+  const stories = getDocumentStoryRanges(fib, documentText.length);
+  const mainStory = stories.find((story) => story.kind === 'main') || { kind: 'main' as const, cpStart: 0, cpEnd: documentText.length };
+  const supplementalTextStories = stories.filter((story) => (
+    (story.kind === 'textbox' || story.kind === 'header-textbox')
+    && normalizeParagraphText(documentText.slice(story.cpStart, story.cpEnd)).replace(/[\r\u0007]/g, '').trim().length > 0
+  ));
 
   const styles = parseStyles(tableBytes, fib.fibRgFcLcb);
   const fonts = parseFonts(tableBytes, fib.fibRgFcLcb);
-  const chpxRuns = readChpxRuns(wordBytes, tableBytes, fib, clx).filter((run) => run.cpStart < mainStoryEnd);
+  const relevantStoryEnd = Math.max(mainStory.cpEnd, ...supplementalTextStories.map((story) => story.cpEnd));
+  const chpxRuns = readChpxRuns(wordBytes, tableBytes, fib, clx)
+    .filter((run) => run.cpStart < relevantStoryEnd)
+    .map((run) => ({ ...run, cpEnd: Math.min(run.cpEnd, relevantStoryEnd) }));
   const papxRuns = readPapxRuns(wordBytes, tableBytes, fib, clx, dataBytes)
-    .filter((run) => run.cpStart < mainStoryEnd)
-    .map((run) => ({ ...run, cpEnd: Math.min(run.cpEnd, mainStoryEnd) }));
+    .filter((run) => run.cpStart < relevantStoryEnd)
+    .map((run) => ({ ...run, cpEnd: Math.min(run.cpEnd, relevantStoryEnd) }));
 
-  const ranges: ParagraphRange[] = papxRuns.length
-    ? papxRuns.map((run) => ({
-        cpStart: run.cpStart,
-        cpEnd: run.cpEnd,
-        terminator: documentText[run.cpEnd - 1] || '',
-        styleId: run.styleId,
-        properties: run.properties,
-      }))
-    : splitParagraphRanges(documentText.slice(0, mainStoryEnd)).map((range) => ({ ...range, styleId: 0, properties: [] }));
+  const ranges: Array<ParagraphRange & { storyKind: StoryRange['kind'] }> = [mainStory, ...supplementalTextStories]
+    .flatMap((story) => buildStoryParagraphRanges(story, documentText, papxRuns));
+  if (supplementalTextStories.length) {
+    pushWarning(
+      warnings,
+      'Recovered text from a legacy Word text-box story; text-box positioning is unavailable, so the content was linearized after the main story.',
+      { code: 'MSDOC_TEXTBOX_STORY_LINEARIZED', storyCount: supplementalTextStories.length },
+    );
+  }
 
   const objectPool = extractObjectPool(cfb);
   const assets: MsDocAsset[] = [];
@@ -583,13 +811,16 @@ export function parseMsDoc(input: ArrayBuffer | Uint8Array | ArrayBufferView, op
   const resolveAsset = createAssetResolver(dataBytes, objectPool, assets, usedAttachmentNames, assetCache, options);
   const chpxCursor = { index: 0 };
 
-  const paragraphs = ranges.map((range) => {
+  const paragraphs = ranges.flatMap((range) => {
     const rawParagraphText = getTextByCp(wordBytes, clx, pieceTexts, range.cpStart, range.cpEnd);
     const terminator = range.terminator === DOC_CONTROL.paragraph || range.terminator === DOC_CONTROL.cellMark ? range.terminator : '';
-    const paragraphText = terminator && rawParagraphText.endsWith(terminator)
+    const rawContent = terminator && rawParagraphText.endsWith(terminator)
       ? rawParagraphText.slice(0, -1)
       : rawParagraphText;
-    return buildParagraphModel({ ...range, terminator }, paragraphText, styles, fonts, chpxRuns, resolveAsset, chpxCursor);
+    const paragraphText = normalizeParagraphText(rawContent);
+    const isTextBoxStory = range.storyKind === 'textbox' || range.storyKind === 'header-textbox';
+    if ((rawContent.includes(DOC_CONTROL.textBoxPlaceholder) || isTextBoxStory) && !paragraphText.trim()) return [];
+    return [buildParagraphModel({ ...range, terminator }, paragraphText, styles, fonts, chpxRuns, resolveAsset, chpxCursor)];
   });
 
   normalizeRowEndOnlyTables(paragraphs);

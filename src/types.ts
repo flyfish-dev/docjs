@@ -223,7 +223,32 @@ export interface BorderSpec {
   borderType?: number;
   lineWidth?: number;
   color?: number;
+  colorRef?: number;
+  frame?: boolean;
+  nil?: boolean;
+  shadow?: boolean;
+  space?: number;
   [key: string]: unknown;
+}
+
+export interface TableBorders {
+  top?: BorderSpec;
+  left?: BorderSpec;
+  bottom?: BorderSpec;
+  right?: BorderSpec;
+  horizontalInside?: BorderSpec;
+  verticalInside?: BorderSpec;
+}
+
+export interface ShadingSpec {
+  foregroundColorIndex?: number;
+  backgroundColorIndex?: number;
+  foregroundColorRef?: number;
+  backgroundColorRef?: number;
+  pattern: number;
+  auto?: boolean;
+  nil?: boolean;
+  legacy?: boolean;
 }
 
 export interface HighlightInfo {
@@ -348,6 +373,7 @@ export interface ItcRange {
 export interface RangeWidthOperand {
   cb?: number;
   range: ItcRange;
+  sides?: number;
   width?: number;
   wWidth?: number;
   ftsWidth?: number;
@@ -357,6 +383,7 @@ export interface RangeBorderOperand {
   cb?: number;
   range: ItcRange;
   border: BorderSpec;
+  bordersToApply: number;
   extra?: Uint8Array;
 }
 
@@ -374,13 +401,9 @@ export interface TableWidthOperand {
 }
 
 export interface TInsertOperand {
-  cb?: number;
-  range?: ItcRange;
   itcFirst?: number;
-  dxaCol?: number[] | number;
-  dxaGapHalf?: number;
   ctc?: number;
-  cells?: unknown[];
+  dxaCol?: number;
   [key: string]: unknown;
 }
 
@@ -402,6 +425,7 @@ export interface TableState {
   autoFit?: unknown;
   widthBefore?: unknown;
   widthAfter?: unknown;
+  borders: TableBorders;
   defTable?: TDefTableOperand;
   operations: DecodedProperty[];
   [key: string]: unknown;
@@ -421,7 +445,9 @@ export interface TableCellMeta {
   textFlow?: number;
   rightBoundary?: number;
   leftBoundary?: number;
-  shading?: unknown;
+  shading?: ShadingSpec;
+  paddingTwips?: Partial<Record<'top' | 'left' | 'bottom' | 'right', number>>;
+  spacingTwips?: Partial<Record<'top' | 'left' | 'bottom' | 'right', number>>;
 }
 
 export interface CharSegment {
@@ -456,13 +482,79 @@ export interface FieldInstructionRaw {
 
 export type FieldInstruction = FieldInstructionHyperlink | FieldInstructionIncludePicture | FieldInstructionRaw;
 
+export interface PicfSummary {
+  pictureOffset: number;
+  lcb: number;
+  cbHeader: number;
+  mm?: number;
+  xExt?: number;
+  yExt?: number;
+  dxaGoalTwips?: number;
+  dyaGoalTwips?: number;
+  scaleXPermille?: number;
+  scaleYPermille?: number;
+  displayWidthTwips?: number;
+  displayHeightTwips?: number;
+}
+
+export interface OfficeArtBlipMeta {
+  recType?: number;
+  recInstance?: number;
+  fbseBlipType?: number;
+  fbseMime?: string | null;
+  fbseTag?: number;
+  fbseSize?: number;
+  fbseRefCount?: number;
+  fbseDelayOffset?: number;
+  fbseName?: string;
+  fbseDelayStream?: string;
+  blipIndex?: number;
+  sourceShapeId?: number;
+}
+
+/** PICF / OfficeArt BLIP / linked-picture metadata used by the HTML renderer. */
+export interface ImageAssetMeta extends PicfSummary, OfficeArtBlipMeta {
+  linkedPath?: string;
+  sourceKind?: 'embedded' | 'linked' | 'fallback';
+  localExternal?: boolean;
+  browserRenderable?: boolean;
+  metafileCompressed?: boolean;
+  metafileCompression?: number;
+  metafileFilter?: number;
+  metafileUncompressedSize?: number;
+  metafileCompressedSize?: number;
+  metafileOriginalByteLength?: number;
+  metafileDecompressed?: boolean;
+  vectorConverted?: boolean;
+  vectorSourceMime?: string;
+  vectorWidth?: number;
+  vectorHeight?: number;
+  vectorRecordCount?: number;
+  fbseIndex?: number;
+  dggOffset?: number;
+  blipIndex?: number;
+  sourceShapeId?: number;
+}
+
+export interface AttachmentAssetMeta {
+  stream?: string;
+  label?: string;
+  originalPath?: string;
+  tempPath?: string;
+  dataSize?: number;
+  sourceKind?: 'ole10-native' | 'package' | 'content' | 'unknown';
+  [key: string]: unknown;
+}
+
 export interface ImageAsset {
   id: string;
   type: 'image';
   mime: string;
   bytes: Uint8Array;
   dataUrl: string;
-  meta?: Record<string, unknown>;
+  sourceUrl?: string;
+  displayable?: boolean;
+  meta?: ImageAssetMeta;
 }
 
 export interface AttachmentAsset {
@@ -472,7 +564,7 @@ export interface AttachmentAsset {
   mime: string;
   bytes: Uint8Array;
   dataUrl: string;
-  meta?: Record<string, unknown>;
+  meta?: AttachmentAssetMeta;
 }
 
 export type MsDocAsset = ImageAsset | AttachmentAsset;
